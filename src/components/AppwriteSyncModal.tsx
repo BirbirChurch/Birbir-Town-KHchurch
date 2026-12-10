@@ -113,6 +113,11 @@ export const AppwriteSyncModal: React.FC<AppwriteSyncModalProps> = ({
       setStatusMessage('Database ID እና Collection ID የእንግሊዝኛ ፊደላትን፣ ቁጥሮችን፣ ".", "_" ወይም "-" ብቻ መያዝ አለባቸው።');
       return;
     }
+    if (cleanCol === cleanDb || (cleanBucket && cleanCol === cleanBucket) || cleanCol === '6b1a2d0900101d27b361') {
+      setStatusIsError(true);
+      setStatusMessage('በCollection / Table ID ሳጥን ውስጥ የStorage Bucket ID ወይም የDatabase ID አያስገቡ (ትክክለኛው Collection ID: 6b19bd2d0039b54a5d42)።');
+      return;
+    }
 
     setIsConnecting(true);
     setStatusIsError(false);

@@ -121,28 +121,48 @@ export const client = new Client();
 const refreshAppwriteRuntimeBindings = (): void => {
   const stored = readStoredRuntimeConfig();
 
-  // Scrub stale placeholder or previously swapped databaseId values in localStorage
+  // Scrub stale placeholder or misassigned/swapped IDs in localStorage
   if (typeof window !== 'undefined' && (stored.databaseId || stored.collectionId || stored.projectId || stored.bucketId)) {
+    const cleanStoredProject = stripQuotesAndWhitespace(stored.projectId);
     const cleanStoredDb = stripQuotesAndWhitespace(stored.databaseId);
     const cleanStoredCol = stripQuotesAndWhitespace(stored.collectionId);
-    const wasSwappedDb = cleanStoredDb === DEFAULT_APPWRITE_COLLECTION_ID;
+    const cleanStoredBucket = stripQuotesAndWhitespace(stored.bucketId);
+
+    const isMisassignedDb =
+      cleanStoredDb === DEFAULT_APPWRITE_COLLECTION_ID ||
+      cleanStoredDb === DEFAULT_APPWRITE_BUCKET_ID ||
+      cleanStoredDb === DEFAULT_APPWRITE_PROJECT_ID;
+    const isMisassignedCol =
+      cleanStoredCol === DEFAULT_APPWRITE_BUCKET_ID ||
+      cleanStoredCol === DEFAULT_APPWRITE_DATABASE_ID ||
+      cleanStoredCol === DEFAULT_APPWRITE_PROJECT_ID;
+    const isMisassignedBucket =
+      cleanStoredBucket === DEFAULT_APPWRITE_COLLECTION_ID ||
+      cleanStoredBucket === DEFAULT_APPWRITE_DATABASE_ID ||
+      cleanStoredBucket === DEFAULT_APPWRITE_PROJECT_ID;
+
     const scrubbed: AppwriteRuntimeConfigInput = {
       endpoint: stored.endpoint ? normalizeAppwriteEndpoint(stored.endpoint) : undefined,
-      projectId: stored.projectId && !isPlaceholderId(stripQuotesAndWhitespace(stored.projectId))
-        ? stripQuotesAndWhitespace(stored.projectId)
-        : undefined,
-      databaseId: wasSwappedDb
+      projectId:
+        cleanStoredProject && !isPlaceholderId(cleanStoredProject)
+          ? cleanStoredProject
+          : undefined,
+      databaseId: isMisassignedDb
         ? DEFAULT_APPWRITE_DATABASE_ID
         : cleanStoredDb && !isPlaceholderId(cleanStoredDb)
         ? cleanStoredDb
         : undefined,
-      collectionId: cleanStoredCol && !isPlaceholderId(cleanStoredCol)
+      collectionId: isMisassignedCol
+        ? DEFAULT_APPWRITE_COLLECTION_ID
+        : cleanStoredCol && !isPlaceholderId(cleanStoredCol)
         ? cleanStoredCol
-        : wasSwappedDb
+        : isMisassignedDb
         ? DEFAULT_APPWRITE_COLLECTION_ID
         : undefined,
-      bucketId: stored.bucketId && !isPlaceholderId(stripQuotesAndWhitespace(stored.bucketId))
-        ? stripQuotesAndWhitespace(stored.bucketId)
+      bucketId: isMisassignedBucket
+        ? DEFAULT_APPWRITE_BUCKET_ID
+        : cleanStoredBucket && !isPlaceholderId(cleanStoredBucket)
+        ? cleanStoredBucket
         : undefined
     };
     const changed =
@@ -151,10 +171,10 @@ const refreshAppwriteRuntimeBindings = (): void => {
       scrubbed.collectionId !== stored.collectionId ||
       scrubbed.bucketId !== stored.bucketId;
     if (changed) {
-      if (wasSwappedDb) {
-        stored.databaseId = scrubbed.databaseId;
-        stored.collectionId = scrubbed.collectionId;
-      }
+      stored.projectId = scrubbed.projectId;
+      stored.databaseId = scrubbed.databaseId;
+      stored.collectionId = scrubbed.collectionId;
+      stored.bucketId = scrubbed.bucketId;
       try {
         if (
           scrubbed.endpoint ||
@@ -1074,6 +1094,29 @@ const startAppwriteSubscription = (
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
+  const isMissingTableOrDbError = (err: unknown): boolean =>
+    err instanceof AppwriteException &&
+    (err.type === 'database_not_found' || err.type === 'collection_not_found');
+
+  const recoverDefaultIdsIfStaleOverride = (): boolean => {
+    if (
+      APPWRITE_DATABASE_ID !== DEFAULT_APPWRITE_DATABASE_ID ||
+      APPWRITE_COLLECTION_ID !== DEFAULT_APPWRITE_COLLECTION_ID ||
+      APPWRITE_PROJECT_ID !== DEFAULT_APPWRITE_PROJECT_ID
+    ) {
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.removeItem(RUNTIME_CONFIG_STORAGE_KEY);
+        } catch {
+          // ignore storage failure
+        }
+      }
+      refreshAppwriteRuntimeBindings();
+      return true;
+    }
+    return false;
+  };
+
   const fetchLatestRemoteDocument = async () => {
     try {
       return await databases.getDocument(
@@ -1082,6 +1125,13 @@ const startAppwriteSubscription = (
         DB_KEY
       );
     } catch (err) {
+      if (isMissingTableOrDbError(err) && recoverDefaultIdsIfStaleOverride()) {
+        return databases.getDocument(
+          APPWRITE_DATABASE_ID,
+          APPWRITE_COLLECTION_ID,
+          DB_KEY
+        );
+      }
       if (isNetworkOrCorsError(err) && switchToSameOriginAppwriteProxy()) {
         await ensureAppwriteSession();
         return databases.getDocument(
@@ -1334,7 +1384,23 @@ export const syncAppDataToAppwrite = async (data: AppData): Promise<boolean> => 
     try {
       await runSyncWithTimeout();
     } catch (firstErr) {
-      if (isNetworkOrCorsError(firstErr) && switchToSameOriginAppwriteProxy()) {
+      if (
+        firstErr instanceof AppwriteException &&
+        (firstErr.type === 'database_not_found' || firstErr.type === 'collection_not_found') &&
+        (APPWRITE_DATABASE_ID !== DEFAULT_APPWRITE_DATABASE_ID ||
+          APPWRITE_COLLECTION_ID !== DEFAULT_APPWRITE_COLLECTION_ID)
+      ) {
+        if (typeof window !== 'undefined') {
+          try {
+            window.localStorage.removeItem(RUNTIME_CONFIG_STORAGE_KEY);
+          } catch {
+            // ignore storage failure
+          }
+        }
+        refreshAppwriteRuntimeBindings();
+        await ensureAppwriteSession();
+        await runSyncWithTimeout();
+      } else if (isNetworkOrCorsError(firstErr) && switchToSameOriginAppwriteProxy()) {
         await ensureAppwriteSession();
         await runSyncWithTimeout();
       } else {
