@@ -6,6 +6,8 @@ import {
   Realtime,
   ID,
   Query,
+  Permission,
+  Role,
   AppwriteException,
   type RealtimeSubscription
 } from 'appwrite';
@@ -195,10 +197,59 @@ const refreshAppwriteRuntimeBindings = (): void => {
     import.meta.env.VITE_APPWRITE_BUCKET_ID
   );
 
+  const effectiveRestEndpoint = getEffectiveClientEndpoint();
   try {
-    client.setEndpoint(APPWRITE_ENDPOINT).setProject(APPWRITE_PROJECT_ID);
+    client.setEndpoint(effectiveRestEndpoint).setProject(APPWRITE_PROJECT_ID);
   } catch {
     client.setEndpoint(DEFAULT_APPWRITE_ENDPOINT).setProject(DEFAULT_APPWRITE_PROJECT_ID);
+  }
+  try {
+    realtimeClient.setEndpoint(APPWRITE_ENDPOINT).setProject(APPWRITE_PROJECT_ID);
+  } catch {
+    realtimeClient.setEndpoint(DEFAULT_APPWRITE_ENDPOINT).setProject(DEFAULT_APPWRITE_PROJECT_ID);
+  }
+};
+
+export const realtimeClient = new Client();
+
+let usingSameOriginProxy = false;
+
+const shouldPreferSameOriginProxy = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname || '';
+  return host.endsWith('.run.app') || host.endsWith('.web.app') || usingSameOriginProxy;
+};
+
+const getEffectiveClientEndpoint = (): string => {
+  if (typeof window !== 'undefined' && shouldPreferSameOriginProxy()) {
+    return `${window.location.origin}/api/appwrite/v1`;
+  }
+  return APPWRITE_ENDPOINT;
+};
+
+const isNetworkOrCorsError = (err: unknown): boolean => {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed') ||
+    msg.includes('unknown_origin') ||
+    msg.includes('invalid origin')
+  );
+};
+
+let sessionAttempted = false;
+
+const switchToSameOriginAppwriteProxy = (): boolean => {
+  if (typeof window === 'undefined' || usingSameOriginProxy) return false;
+  usingSameOriginProxy = true;
+  sessionAttempted = false;
+  try {
+    client.setEndpoint(`${window.location.origin}/api/appwrite/v1`).setProject(APPWRITE_PROJECT_ID);
+    return true;
+  } catch {
+    return false;
   }
 };
 
@@ -207,7 +258,7 @@ refreshAppwriteRuntimeBindings();
 export const account = new Account(client);
 export const databases = new Databases(client);
 export const storage = new Storage(client);
-export const realtime = new Realtime(client);
+export const realtime = new Realtime(realtimeClient);
 export { ID, Query };
 
 export const isAppwriteDatabaseConfigured = (): boolean =>
@@ -256,8 +307,6 @@ export const getActiveProjectProfile = (): AppwriteProjectProfile => ({
 // ============================================================================
 // APPWRITE AUTHENTICATION / SESSION HELPERS
 // ============================================================================
-let sessionAttempted = false;
-
 export const getCurrentAppwriteUser = async () => {
   try {
     return await account.get();
@@ -270,13 +319,29 @@ export const ensureAppwriteSession = async (): Promise<boolean> => {
   try {
     await account.get();
     return true;
-  } catch {
+  } catch (getErr) {
+    if (isNetworkOrCorsError(getErr) && switchToSameOriginAppwriteProxy()) {
+      try {
+        await account.get();
+        return true;
+      } catch {
+        // continue to createAnonymousSession via proxy
+      }
+    }
     if (sessionAttempted) return false;
     sessionAttempted = true;
     try {
       await account.createAnonymousSession();
       return true;
-    } catch {
+    } catch (anonErr) {
+      if (isNetworkOrCorsError(anonErr) && switchToSameOriginAppwriteProxy()) {
+        try {
+          await account.createAnonymousSession();
+          return true;
+        } catch {
+          return false;
+        }
+      }
       // Anonymous auth may be disabled if Collection permissions use Role: Any
       return false;
     }
@@ -301,7 +366,8 @@ export const signOutAppwriteSession = async () => {
 const LOCAL_STORAGE_KEY = 'birbir_khc_local_data';
 const BACKUP_STORAGE_KEY = 'birbir_khc_safety_backup';
 const DB_KEY = 'kaleheywet_data';
-const MAX_PAYLOAD_CHARS = 450_000;
+const MAX_DOC_UTF8_BYTES = 52_000;
+const CHUNK_SLICE_UTF8_BYTES = 45_000;
 
 export const countStudentsInData = (data: any): number => {
   if (!data?.students || typeof data.students !== 'object') return 0;
@@ -544,6 +610,14 @@ const classifyAppwriteError = (
         'የAppwrite Collection ፍቃድ አልተከፈተም። እባክዎ በAppwrite Console ውስጥ Read/Create/Update permissions ይክፈቱ።'
     };
   }
+  if (isNetworkOrCorsError(err)) {
+    const hostHint =
+      typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
+    return {
+      diagStatus: 'offline',
+      message: `የAppwrite ግንኙነት አልተሳካም (Failed to fetch)። በAppwrite Console -> Add Platform -> Web ውስጥ "${hostHint}" መጨመሩን ወይም ኢንተርኔትዎን ያረጋግጡ።`
+    };
+  }
   return { diagStatus: 'offline', message: rawMsg };
 };
 
@@ -552,13 +626,79 @@ const stripUndefinedForAppwrite = <T>(obj: T): T => {
 };
 
 // ============================================================================
-// APPWRITE DATABASE DOCUMENT READ / WRITE (WITH CHUNKING SUPPORT)
+// APPWRITE DATABASE DOCUMENT READ / WRITE (SCHEMA-ADAPTIVE + UTF-8 CHUNKING)
 // ============================================================================
+type AppwriteDocSchemaMode = 'auto' | 'payload' | 'birbir_church1';
+let activeDocSchemaMode: AppwriteDocSchemaMode = 'auto';
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+const getUtf8ByteLength = (str: string): number => {
+  if (utf8Encoder) return utf8Encoder.encode(str).length;
+  return str.length * 3;
+};
+
+const splitStringByUtf8Bytes = (str: string, maxBytes: number): string[] => {
+  if (!str) return [''];
+  if (getUtf8ByteLength(str) <= maxBytes) return [str];
+
+  const chunks: string[] = [];
+  let startIdx = 0;
+  let currentBytes = 0;
+
+  for (let i = 0; i < str.length; ) {
+    const cp = str.codePointAt(i) ?? 0;
+    const charLen = cp > 0xffff ? 2 : 1;
+    const cpBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+
+    if (currentBytes + cpBytes > maxBytes && i > startIdx) {
+      chunks.push(str.slice(startIdx, i));
+      startIdx = i;
+      currentBytes = 0;
+    }
+
+    currentBytes += cpBytes;
+    i += charLen;
+  }
+
+  if (startIdx < str.length) {
+    chunks.push(str.slice(startIdx));
+  }
+  return chunks;
+};
+
+const detectDocSchemaFromSnapshot = (docData: any): void => {
+  if (!docData || typeof docData !== 'object') return;
+  if ('Birbir_Church1' in docData && !('payload' in docData)) {
+    activeDocSchemaMode = 'birbir_church1';
+  } else if ('payload' in docData) {
+    activeDocSchemaMode = 'payload';
+  }
+};
+
 const parseDocumentPayload = (docData: any): any | null => {
   if (!docData || typeof docData !== 'object') return null;
+  detectDocSchemaFromSnapshot(docData);
+
+  const candidateFields: string[] = [];
   if (typeof docData.payload === 'string' && docData.payload.trim().length > 0) {
+    candidateFields.push(docData.payload);
+  }
+  if (typeof docData.Birbir_Church1 === 'string' && docData.Birbir_Church1.trim().length > 0) {
+    candidateFields.push(docData.Birbir_Church1);
+  }
+  for (const [key, val] of Object.entries(docData)) {
+    if (!key.startsWith('$') && key !== 'payload' && key !== 'Birbir_Church1' && typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        candidateFields.push(trimmed);
+      }
+    }
+  }
+
+  for (const raw of candidateFields) {
     try {
-      const parsed = JSON.parse(docData.payload);
+      const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         if (!parsed._syncMeta && docData.clientId) {
           parsed._syncMeta = { clientId: docData.clientId, timestamp: Date.now() };
@@ -566,27 +706,71 @@ const parseDocumentPayload = (docData: any): any | null => {
         return parsed;
       }
     } catch {
-      return null;
+      // try next field
     }
   }
-  // Support direct fields if stored outside `payload`
+
   if (hasRecognizableAppFields(docData)) {
     return docData;
   }
   return null;
 };
 
-const upsertAppwriteDocument = async (
-  documentId: string,
+const buildDocumentBodyForMode = (
+  mode: Exclude<AppwriteDocSchemaMode, 'auto'>,
   payloadStr: string,
   clientId: string
-): Promise<void> => {
-  const body = {
+): Record<string, any> => {
+  if (mode === 'birbir_church1') {
+    return {
+      Birbir_Church1: payloadStr
+    };
+  }
+  return {
     payload: payloadStr,
     clientId,
     updatedAt: new Date().toISOString()
   };
+};
 
+const createDocumentWithBestPermissions = async (
+  documentId: string,
+  body: Record<string, any>
+): Promise<void> => {
+  const sharedPerms = [
+    Permission.read(Role.any()),
+    Permission.update(Role.any()),
+    Permission.read(Role.users()),
+    Permission.update(Role.users())
+  ];
+  try {
+    await databases.createDocument(
+      APPWRITE_DATABASE_ID,
+      APPWRITE_COLLECTION_ID,
+      documentId,
+      body,
+      sharedPerms
+    );
+  } catch (err) {
+    // If collection rejects custom document permissions, fall back to collection defaults
+    if (err instanceof AppwriteException && err.code === 400) {
+      const msg = String(err.message || '').toLowerCase();
+      if (msg.includes('permission') || msg.includes('role')) {
+        await databases.createDocument(APPWRITE_DATABASE_ID, APPWRITE_COLLECTION_ID, documentId, body);
+        return;
+      }
+    }
+    throw err;
+  }
+};
+
+const upsertWithMode = async (
+  documentId: string,
+  mode: Exclude<AppwriteDocSchemaMode, 'auto'>,
+  payloadStr: string,
+  clientId: string
+): Promise<void> => {
+  const body = buildDocumentBodyForMode(mode, payloadStr, clientId);
   try {
     await databases.updateDocument(
       APPWRITE_DATABASE_ID,
@@ -596,12 +780,33 @@ const upsertAppwriteDocument = async (
     );
   } catch (err) {
     if (err instanceof AppwriteException && err.code === 404 && err.type === 'document_not_found') {
-      await databases.createDocument(
-        APPWRITE_DATABASE_ID,
-        APPWRITE_COLLECTION_ID,
-        documentId,
-        body
-      );
+      await createDocumentWithBestPermissions(documentId, body);
+      return;
+    }
+    throw err;
+  }
+};
+
+const upsertAppwriteDocument = async (
+  documentId: string,
+  payloadStr: string,
+  clientId: string
+): Promise<void> => {
+  const primaryMode: Exclude<AppwriteDocSchemaMode, 'auto'> =
+    activeDocSchemaMode === 'birbir_church1' ? 'birbir_church1' : 'payload';
+
+  try {
+    await upsertWithMode(documentId, primaryMode, payloadStr, clientId);
+  } catch (err) {
+    if (
+      err instanceof AppwriteException &&
+      err.code === 400 &&
+      (err.type === 'document_invalid_structure' || String(err.message || '').toLowerCase().includes('unknown attribute'))
+    ) {
+      const altMode: Exclude<AppwriteDocSchemaMode, 'auto'> =
+        primaryMode === 'payload' ? 'birbir_church1' : 'payload';
+      activeDocSchemaMode = altMode;
+      await upsertWithMode(documentId, altMode, payloadStr, clientId);
       return;
     }
     throw err;
@@ -613,37 +818,67 @@ const writeAppDataToAppwrite = async (payload: any): Promise<void> => {
   const clientId = String(cleanPayload?._syncMeta?.clientId || CLIENT_SESSION_ID);
   const fullSerialized = JSON.stringify({ ...cleanPayload, _membersChunkCount: 0 });
 
-  if (fullSerialized.length < MAX_PAYLOAD_CHARS) {
+  if (getUtf8ByteLength(fullSerialized) <= MAX_DOC_UTF8_BYTES) {
     await upsertAppwriteDocument(DB_KEY, fullSerialized, clientId);
     return;
   }
 
-  const allMembers = Array.isArray(cleanPayload.churchMembers) ? cleanPayload.churchMembers : [];
-  const CHUNK_SIZE = 750;
-  const chunks: any[][] = [];
-  for (let i = 0; i < allMembers.length; i += CHUNK_SIZE) {
-    chunks.push(allMembers.slice(i, i + CHUNK_SIZE));
+  // Universal UTF-8 byte-safe chunking so large Amharic datasets stay well under Appwrite's 65,535-byte column limit
+  const slices = splitStringByUtf8Bytes(fullSerialized, CHUNK_SLICE_UTF8_BYTES);
+  const BATCH_SIZE = 4;
+  for (let i = 0; i < slices.length; i += BATCH_SIZE) {
+    const batch = slices.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map((slice, offset) =>
+        upsertAppwriteDocument(
+          `${DB_KEY}_p_${i + offset}`,
+          JSON.stringify({ __chunkIdx: i + offset, data: slice }),
+          clientId
+        )
+      )
+    );
   }
 
-  await Promise.all(
-    chunks.map((chunk, idx) =>
-      upsertAppwriteDocument(
-        `${DB_KEY}_m_${idx}`,
-        JSON.stringify({ members: chunk, _syncMeta: cleanPayload._syncMeta || null }),
-        clientId
-      )
-    )
-  );
-
-  const mainWithoutMembers = JSON.stringify({
-    ...cleanPayload,
-    churchMembers: [],
-    _membersChunkCount: chunks.length
+  const manifestStr = JSON.stringify({
+    __chunkedPayload: true,
+    chunkCount: slices.length,
+    totalBytes: getUtf8ByteLength(fullSerialized),
+    _syncMeta: cleanPayload._syncMeta || null
   });
-  await upsertAppwriteDocument(DB_KEY, mainWithoutMembers, clientId);
+  await upsertAppwriteDocument(DB_KEY, manifestStr, clientId);
 };
 
 const readChunksFromAppwrite = async (parsedMain: any): Promise<any> => {
+  // 1. Reassemble universal UTF-8 byte-chunked payload if present
+  const envelopeCount = Number(parsedMain?.__chunkCount || parsedMain?.chunkCount || 0);
+  if (parsedMain?.__chunkedPayload === true && envelopeCount > 0) {
+    const partDocs = await Promise.all(
+      Array.from({ length: envelopeCount }, (_, idx) =>
+        databases
+          .getDocument(APPWRITE_DATABASE_ID, APPWRITE_COLLECTION_ID, `${DB_KEY}_p_${idx}`)
+          .catch(() => null)
+      )
+    );
+    const joined = partDocs
+      .map((docSnap) => {
+        if (!docSnap) return '';
+        const parsedPart = parseDocumentPayload(docSnap);
+        return typeof parsedPart?.data === 'string' ? parsedPart.data : '';
+      })
+      .join('');
+    if (joined.trim().startsWith('{')) {
+      try {
+        const reassembled = JSON.parse(joined);
+        if (reassembled && typeof reassembled === 'object') {
+          return reassembled;
+        }
+      } catch {
+        // fall through to legacy or parsedMain
+      }
+    }
+  }
+
+  // 2. Legacy churchMembers chunking compatibility
   const chunkCount = Number(parsedMain?._membersChunkCount || 0);
   if (chunkCount <= 0) return parsedMain;
 
@@ -837,21 +1072,48 @@ const startAppwriteSubscription = (
     onStatusChange('connected', currentDiagnostic);
   };
 
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  const fetchLatestRemoteDocument = async () => {
+    try {
+      return await databases.getDocument(
+        APPWRITE_DATABASE_ID,
+        APPWRITE_COLLECTION_ID,
+        DB_KEY
+      );
+    } catch (err) {
+      if (isNetworkOrCorsError(err) && switchToSameOriginAppwriteProxy()) {
+        await ensureAppwriteSession();
+        return databases.getDocument(
+          APPWRITE_DATABASE_ID,
+          APPWRITE_COLLECTION_ID,
+          DB_KEY
+        );
+      }
+      throw err;
+    }
+  };
+
   const bootstrapAndSubscribe = async () => {
     await ensureAppwriteSession();
     if (disposed) return;
 
     try {
-      const docSnap = await databases.getDocument(
-        APPWRITE_DATABASE_ID,
-        APPWRITE_COLLECTION_ID,
-        DB_KEY
-      );
+      const docSnap = await fetchLatestRemoteDocument();
       if (disposed) return;
       const parsed = parseDocumentPayload(docSnap);
       if (parsed) {
         const fullData = await readChunksFromAppwrite(parsed).catch(() => parsed);
         handleRemoteData(fullData);
+      } else {
+        currentDiagnostic = {
+          status: 'connected',
+          projectId: profile.id,
+          projectLabel: profile.label,
+          lastSyncTime: new Date().toLocaleTimeString('am-ET'),
+          totalStudentsLocal: countStudentsInData(initialLocal)
+        };
+        onStatusChange('connected', currentDiagnostic);
       }
     } catch (err) {
       if (disposed) return;
@@ -898,6 +1160,7 @@ const startAppwriteSubscription = (
     }
 
     if (disposed) return;
+    let realtimeActive = false;
     try {
       const channel = `databases.${APPWRITE_DATABASE_ID}.collections.${APPWRITE_COLLECTION_ID}.documents.${DB_KEY}`;
       const sub = await realtime.subscribe(channel, async (event) => {
@@ -916,9 +1179,27 @@ const startAppwriteSubscription = (
         void sub.unsubscribe().catch(() => {});
       } else {
         activeSub = sub;
+        realtimeActive = true;
       }
     } catch {
-      // Realtime WebSocket failures fall back safely to standard reads/writes
+      // Realtime WebSocket failures fall back safely to background polling
+    }
+
+    if (!realtimeActive && !disposed) {
+      pollTimer = setInterval(async () => {
+        if (disposed) return;
+        try {
+          const docSnap = await fetchLatestRemoteDocument();
+          if (disposed) return;
+          const parsed = parseDocumentPayload(docSnap);
+          if (parsed) {
+            const fullData = await readChunksFromAppwrite(parsed).catch(() => parsed);
+            handleRemoteData(fullData);
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      }, 45_000);
     }
   };
 
@@ -926,6 +1207,10 @@ const startAppwriteSubscription = (
 
   return () => {
     disposed = true;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
     if (activeSub) {
       void activeSub.unsubscribe().catch(() => {});
       activeSub = null;
@@ -955,6 +1240,7 @@ export const subscribeToAppData = (
 
 export const reconnectAppwriteSync = (): void => {
   if (!activeSubscriptionHooks) return;
+  sessionAttempted = false;
   if (activeSubscriptionCleanup) {
     activeSubscriptionCleanup();
     activeSubscriptionCleanup = null;
@@ -1038,10 +1324,24 @@ export const syncAppDataToAppwrite = async (data: AppData): Promise<boolean> => 
 
   try {
     await ensureAppwriteSession();
-    await Promise.race([
-      writeAppDataToAppwrite(payload),
-      new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 15000))
-    ]);
+    const runSyncWithTimeout = async () => {
+      await Promise.race([
+        writeAppDataToAppwrite(payload),
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('timeout')), 35000))
+      ]);
+    };
+
+    try {
+      await runSyncWithTimeout();
+    } catch (firstErr) {
+      if (isNetworkOrCorsError(firstErr) && switchToSameOriginAppwriteProxy()) {
+        await ensureAppwriteSession();
+        await runSyncWithTimeout();
+      } else {
+        throw firstErr;
+      }
+    }
+
     currentDiagnostic = {
       ...currentDiagnostic,
       status: 'connected',

@@ -829,25 +829,73 @@ interface AppwriteCachedDb {
 
 let appwriteCache: AppwriteCachedDb | null = null;
 
-function buildAppwriteHeaders(): Record<string, string> {
+let serverAnonFallbackCookies = '';
+let serverAnonSessionPromise: Promise<string> | null = null;
+
+async function ensureServerAppwriteSessionHeader(): Promise<string> {
+  if (APPWRITE_API_KEY) return '';
+  if (serverAnonFallbackCookies) return serverAnonFallbackCookies;
+  if (!serverAnonSessionPromise) {
+    serverAnonSessionPromise = (async () => {
+      try {
+        const res = await fetch(`${APPWRITE_ENDPOINT}/account/sessions/anonymous`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Appwrite-Project': APPWRITE_PROJECT_ID
+          }
+        });
+        const fc = res.headers.get('x-fallback-cookies') || '';
+        if (fc) {
+          serverAnonFallbackCookies = fc;
+        }
+      } catch {
+        // ignore session bootstrap error
+      } finally {
+        serverAnonSessionPromise = null;
+      }
+      return serverAnonFallbackCookies;
+    })();
+  }
+  return serverAnonSessionPromise;
+}
+
+function buildAppwriteHeaders(fallbackCookies = ''): Record<string, string> {
   const headers: Record<string, string> = {
     'X-Appwrite-Project': APPWRITE_PROJECT_ID,
     'Content-Type': 'application/json'
   };
   if (APPWRITE_API_KEY) {
     headers['X-Appwrite-Key'] = APPWRITE_API_KEY;
+  } else if (fallbackCookies) {
+    headers['X-Fallback-Cookies'] = fallbackCookies;
   }
   return headers;
 }
 
 function parseAppwriteDocPayload(doc: Record<string, any> | null | undefined): Record<string, any> | null {
   if (!doc || typeof doc !== 'object') return null;
+  const candidateFields: string[] = [];
   if (typeof doc.payload === 'string' && doc.payload.trim().length > 0) {
+    candidateFields.push(doc.payload);
+  }
+  if (typeof doc.Birbir_Church1 === 'string' && doc.Birbir_Church1.trim().length > 0) {
+    candidateFields.push(doc.Birbir_Church1);
+  }
+  for (const [key, val] of Object.entries(doc)) {
+    if (!key.startsWith('$') && key !== 'payload' && key !== 'Birbir_Church1' && typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        candidateFields.push(trimmed);
+      }
+    }
+  }
+  for (const raw of candidateFields) {
     try {
-      const parsed = JSON.parse(doc.payload);
+      const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') return parsed as Record<string, any>;
     } catch {
-      return null;
+      // try next candidate
     }
   }
   return doc;
@@ -869,15 +917,52 @@ async function loadAppwriteAppData(forceRefresh = false): Promise<AppwriteCached
   const baseCollectionUrl = `${APPWRITE_ENDPOINT}/databases/${encodeURIComponent(
     APPWRITE_DATABASE_ID
   )}/collections/${encodeURIComponent(APPWRITE_COLLECTION_ID)}/documents`;
-  const headers = buildAppwriteHeaders();
+  const anonCookie = await ensureServerAppwriteSessionHeader();
+  const headers = buildAppwriteHeaders(anonCookie);
 
   try {
-    const resp = await fetch(`${baseCollectionUrl}/kaleheywet_data`, { headers });
+    let resp = await fetch(`${baseCollectionUrl}/kaleheywet_data`, { headers });
+    if (resp.status === 401 && !APPWRITE_API_KEY) {
+      serverAnonFallbackCookies = '';
+      const refreshedCookie = await ensureServerAppwriteSessionHeader();
+      resp = await fetch(`${baseCollectionUrl}/kaleheywet_data`, {
+        headers: buildAppwriteHeaders(refreshedCookie)
+      });
+    }
     if (!resp.ok) {
       return appwriteCache;
     }
     const rawDoc = (await resp.json()) as Record<string, any>;
-    const root = parseAppwriteDocPayload(rawDoc) || {};
+    let root = parseAppwriteDocPayload(rawDoc) || {};
+
+    // Reassemble UTF-8 byte-split envelope chunks if stored in __chunkedPayload format
+    const envelopeChunks = Number(root.__chunkCount || root.chunkCount || 0);
+    if (root.__chunkedPayload === true && envelopeChunks > 0 && envelopeChunks <= 80) {
+      const activeHeaders = buildAppwriteHeaders(serverAnonFallbackCookies);
+      const partDocs = await Promise.all(
+        Array.from({ length: envelopeChunks }, (_, idx) =>
+          fetch(`${baseCollectionUrl}/kaleheywet_data_p_${idx}`, { headers: activeHeaders })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null)
+        )
+      );
+      const joined = partDocs
+        .map((pDoc: any) => {
+          const parsedPart = parseAppwriteDocPayload(pDoc);
+          return typeof parsedPart?.data === 'string' ? parsedPart.data : '';
+        })
+        .join('');
+      if (joined.trim().startsWith('{')) {
+        try {
+          const reassembled = JSON.parse(joined);
+          if (reassembled && typeof reassembled === 'object') {
+            root = reassembled as Record<string, any>;
+          }
+        } catch {
+          // keep fallback root
+        }
+      }
+    }
 
     let allMembers: any[] = Array.isArray(root.churchMembers) ? [...root.churchMembers] : [];
     const membersByChapel: Record<string, number> = {};
@@ -888,9 +973,10 @@ async function loadAppwriteAppData(forceRefresh = false): Promise<AppwriteCached
 
     const chunkCount = Number(root._membersChunkCount || 0);
     if (chunkCount > 0 && chunkCount <= 40) {
+      const activeHeaders = buildAppwriteHeaders(serverAnonFallbackCookies);
       const chunkResults = await Promise.all(
         Array.from({ length: chunkCount }, (_, idx) =>
-          fetch(`${baseCollectionUrl}/kaleheywet_data_m_${idx}`, { headers })
+          fetch(`${baseCollectionUrl}/kaleheywet_data_m_${idx}`, { headers: activeHeaders })
             .then((r) => (r.ok ? r.json() : null))
             .catch(() => null)
         )
@@ -2527,6 +2613,104 @@ const SERVER_BOOT_ID = `${Date.now().toString(36)}_${Math.random().toString(36).
 
 async function startServer() {
   const app = express();
+
+  // Same-origin Appwrite REST proxy (avoids browser 403 general_unknown_origin / CORS blocks on preview domains)
+  app.use(
+    '/api/appwrite/v1',
+    express.raw({ type: '*/*', limit: '25mb' }),
+    async (req: Request, res: Response) => {
+      const subPath = req.url || '/';
+      if (!subPath.startsWith('/') || subPath.includes('..')) {
+        res.status(400).json({ message: 'Invalid Appwrite proxy path' });
+        return;
+      }
+
+      const targetUrl = `${APPWRITE_ENDPOINT}${subPath}`;
+      const forwardHeaders: Record<string, string> = {};
+      const allowedHeaderNames = [
+        'accept',
+        'content-type',
+        'content-range',
+        'cookie',
+        'range',
+        'x-appwrite-project',
+        'x-appwrite-locale',
+        'x-appwrite-mode',
+        'x-appwrite-jwt',
+        'x-appwrite-response-format',
+        'x-appwrite-timeout',
+        'x-appwrite-id',
+        'x-appwrite-timestamp',
+        'x-appwrite-session',
+        'x-appwrite-platform',
+        'x-fallback-cookies',
+        'x-sdk-version',
+        'x-sdk-name',
+        'x-sdk-language',
+        'x-sdk-platform',
+        'x-sdk-profile'
+      ];
+
+      for (const name of allowedHeaderNames) {
+        const val = req.headers[name];
+        if (typeof val === 'string' && val.length > 0) {
+          forwardHeaders[name] = val;
+        }
+      }
+      if (!forwardHeaders['x-appwrite-project']) {
+        forwardHeaders['x-appwrite-project'] = APPWRITE_PROJECT_ID;
+      }
+
+      const controller = new AbortController();
+      const timeoutHandle = setTimeout(() => controller.abort(), 25_000);
+
+      try {
+        const hasBody =
+          req.method !== 'GET' &&
+          req.method !== 'HEAD' &&
+          Buffer.isBuffer(req.body) &&
+          req.body.length > 0;
+
+        const upstream = await fetch(targetUrl, {
+          method: req.method,
+          headers: forwardHeaders,
+          body: hasBody ? new Uint8Array(req.body) : undefined,
+          signal: controller.signal
+        });
+
+        const passResponseHeaders = [
+          'content-type',
+          'content-disposition',
+          'cache-control',
+          'x-fallback-cookies',
+          'x-appwrite-session',
+          'etag',
+          'accept-ranges',
+          'content-range'
+        ];
+        for (const hName of passResponseHeaders) {
+          const val = upstream.headers.get(hName);
+          if (val) res.setHeader(hName, val);
+        }
+        const setCookieHeader =
+          typeof (upstream.headers as any).getSetCookie === 'function'
+            ? ((upstream.headers as any).getSetCookie() as string[])
+            : [];
+        if (setCookieHeader.length > 0) {
+          res.setHeader('set-cookie', setCookieHeader);
+        }
+
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        res.status(upstream.status).send(buf);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Appwrite proxy connection failed';
+        res.status(502).json({ message: msg, code: 502, type: 'proxy_network_error' });
+      } finally {
+        clearTimeout(timeoutHandle);
+      }
+    }
+  );
+
   app.use(express.json({ limit: '128kb' }));
 
   app.get('/api/runtime-version', (_req: Request, res: Response) => {
